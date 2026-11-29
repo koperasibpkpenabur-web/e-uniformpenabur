@@ -175,6 +175,7 @@ export default function MobileStorefront() {
   const [cart, setCart] = useState([]);
   const [addedNotice, setAddedNotice] = useState(null);
   const [isCartBouncing, setIsCartBouncing] = useState(false);
+  const [activeAcademicYear, setActiveAcademicYear] = useState('2026/2027');
 
   // Modals
   const [activeProductModal, setActiveProductModal] = useState(null);
@@ -520,7 +521,7 @@ export default function MobileStorefront() {
             base64Data: base64Data,
             folderId: targetFolderId,
             schoolName: cleanSchool,
-            academicYear: '2026/2027',
+            academicYear: activeAcademicYear,
             type: 'parent_payment_receipt',
           }),
         });
@@ -609,6 +610,21 @@ export default function MobileStorefront() {
     };
 
     initData();
+
+    // Ambil Tahun Ajaran Aktif secara dinamis dari tabel app_settings Supabase
+    const loadAcademicYear = async () => {
+      try {
+        const { data } = await supabase
+          .from('app_settings')
+          .select('value')
+          .eq('key', 'active_academic_year')
+          .limit(1);
+        if (data && data.length > 0 && data[0].value) {
+          setActiveAcademicYear(data[0].value);
+        }
+      } catch (e) { }
+    };
+    loadAcademicYear();
 
     fetchLiveParentOrders();
   }, []);
@@ -1273,7 +1289,7 @@ export default function MobileStorefront() {
       bank_name: schoolPayment.bankName,
       bank_account_number: schoolPayment.bankAccountNumber,
       status: 'submitted',
-      academic_year: '2026/2027',
+      academic_year: activeAcademicYear,
       created_at: new Date().toISOString(),
       items: [...cart],
     };
@@ -1302,7 +1318,7 @@ export default function MobileStorefront() {
           payment_status: 'unpaid',
           payment_receipt_url: null,
           status: 'submitted',
-          academic_year: '2026/2027',
+          academic_year: activeAcademicYear,
           created_at: pendingOrderRecord.created_at,
         },
       ]);
@@ -1370,7 +1386,7 @@ export default function MobileStorefront() {
       bank_name: schoolPayment.bankName,
       bank_account_number: schoolPayment.bankAccountNumber,
       status: 'submitted',
-      academic_year: '2026/2027',
+      academic_year: activeAcademicYear,
       created_at: existingPending?.created_at || new Date().toISOString(),
       items: cart.length > 0 ? cart : (existingPending?.items || []),
     };
@@ -1411,7 +1427,7 @@ export default function MobileStorefront() {
             payment_status: 'pending_verification',
             payment_receipt_url: proofDriveUrl.trim() || 'Uploaded to School Google Drive',
             status: 'submitted',
-            academic_year: '2026/2027',
+            academic_year: activeAcademicYear,
           },
         ]);
       }
@@ -1803,7 +1819,7 @@ export default function MobileStorefront() {
                 Pilihan Seragam ({filteredProducts.length})
               </span>
               <span className="text-[11px] text-slate-400 font-medium">
-                Tahun Ajaran 2026/2027
+                Tahun Ajaran {activeAcademicYear}
               </span>
             </div>
 
