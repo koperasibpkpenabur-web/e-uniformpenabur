@@ -629,6 +629,28 @@ export default function MobileStorefront() {
     fetchLiveParentOrders();
   }, []);
 
+  // 2B. Live Realtime Listener: Sinkronisasi status riwayat pesanan seketika saat diproses sekolah di Aksara
+  useEffect(() => {
+    let isSubscribed = true;
+    const ordersChannel = supabase
+      .channel('realtime_kanvas_parent_orders')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'parent_orders' },
+        () => {
+          if (isSubscribed) {
+            fetchLiveParentOrders();
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      isSubscribed = false;
+      supabase.removeChannel(ordersChannel);
+    };
+  }, [parentProfile?.email]);
+
   // 3. Fetch live products dari Supabase (Server-Query Terarah Sesuai Jenjang Siswa Aktif)
   useEffect(() => {
     let isSubscribed = true;
