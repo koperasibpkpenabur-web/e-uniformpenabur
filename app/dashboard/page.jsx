@@ -176,6 +176,7 @@ export default function MobileStorefront() {
   const [addedNotice, setAddedNotice] = useState(null);
   const [isCartBouncing, setIsCartBouncing] = useState(false);
   const [activeAcademicYear, setActiveAcademicYear] = useState('2026/2027');
+  const [kanvasAppMode, setKanvasAppMode] = useState('live');
 
   // Modals
   const [activeProductModal, setActiveProductModal] = useState(null);
@@ -611,22 +612,45 @@ export default function MobileStorefront() {
 
     initData();
 
-    // Ambil Tahun Ajaran Aktif secara dinamis dari tabel app_settings Supabase
-    const loadAcademicYear = async () => {
+    // Ambil Tahun Ajaran Aktif & Mode Operasional secara dinamis dari tabel app_settings Supabase
+    const loadAppSettings = async () => {
       try {
         const { data } = await supabase
           .from('app_settings')
-          .select('value')
-          .eq('key', 'active_academic_year')
-          .limit(1);
-        if (data && data.length > 0 && data[0].value) {
-          setActiveAcademicYear(data[0].value);
+          .select('key, value')
+          .in('key', ['active_academic_year', 'kanvas_app_mode']);
+        if (data && data.length > 0) {
+          const yrRow = data.find((d) => d.key === 'active_academic_year');
+          if (yrRow && yrRow.value) {
+            setActiveAcademicYear(yrRow.value);
+          }
+          const modeRow = data.find((d) => d.key === 'kanvas_app_mode');
+          if (modeRow && modeRow.value) {
+            setKanvasAppMode(modeRow.value);
+          } else {
+            setKanvasAppMode('live');
+          }
         }
       } catch (e) { }
     };
-    loadAcademicYear();
+    loadAppSettings();
+
+    const settingsChannel = supabase
+      .channel('realtime_kanvas_app_settings')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'app_settings' },
+        () => {
+          loadAppSettings();
+        }
+      )
+      .subscribe();
 
     fetchLiveParentOrders();
+
+    return () => {
+      supabase.removeChannel(settingsChannel);
+    };
   }, []);
 
   // 2B. Live Realtime Listener: Sinkronisasi status riwayat pesanan seketika saat diproses sekolah di Aksara
@@ -845,14 +869,12 @@ export default function MobileStorefront() {
 
       const { data: remoteOrders, error } = await query.order('created_at', { ascending: false });
 
-      if (!error && remoteOrders && remoteOrders.length > 0) {
-        const remoteMap = new Map(remoteOrders.map((ro) => [ro.id, ro]));
-        const merged = [];
-
-        // Masukkan semua remote orders dengan data termutakhir
-        remoteOrders.forEach((ro) => {
+      if (!error && Array.isArray(remoteOrders)) {
+        // Supabase adalah Single Source of Truth (SSOT):
+        // Pesanan yang sudah dihapus/di-reset oleh Admin di Aksara otomatis ikut hilang dari HP penguji/orang tua.
+        const syncedOrders = remoteOrders.map((ro) => {
           const matchedLocal = localList.find((lo) => (lo.id || lo.order_number) === ro.id);
-          merged.push({
+          return {
             ...(matchedLocal || {}),
             ...ro,
             items: (ro.items && ro.items.length > 0)
@@ -862,20 +884,12 @@ export default function MobileStorefront() {
                 price: it.price_student || it.price || 0,
               }))
               : (matchedLocal?.items || []),
-          });
+          };
         });
 
-        // Pertahankan pesanan lokal yang belum ada di remote
-        localList.forEach((lo) => {
-          const loId = lo.id || lo.order_number;
-          if (!remoteMap.has(loId)) {
-            merged.push(lo);
-          }
-        });
-
-        setMyOrders(merged);
+        setMyOrders(syncedOrders);
         if (typeof window !== 'undefined') {
-          localStorage.setItem('kanvas_my_orders', JSON.stringify(merged));
+          localStorage.setItem('kanvas_my_orders', JSON.stringify(syncedOrders));
         }
       }
     } catch (err) {
@@ -1687,6 +1701,13 @@ export default function MobileStorefront() {
           </div>
         )}
       </header>
+
+      {/* Banner Mode Uji Coba / Simulasi (Aktif saat sakelar Admin Aksara di mode testing) */}
+      {kanvasAppMode === 'testing' && (
+        <div className="bg-amber-400 text-slate-950 px-4 py-2 text-center text-xs font-black tracking-wide shadow-sm border-b border-amber-500 flex items-center justify-center gap-1.5">
+          <span>⚠️ MODE UJI COBA / SIMULASI</span>
+        </div>
+      )}
 
       {/* Floating Notice: Added to Cart */}
       {addedNotice && (
