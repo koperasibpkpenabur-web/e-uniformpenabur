@@ -634,60 +634,95 @@ export default function MobileStorefront() {
       } catch (e) { }
     };
     loadAppSettings();
-
-    const settingsChannel = supabase
-      .channel('realtime_kanvas_app_settings')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'app_settings' },
-        () => {
-          loadAppSettings();
-        }
-      )
-      .subscribe();
-
     fetchLiveParentOrders();
-
-    return () => {
-      supabase.removeChannel(settingsChannel);
-    };
   }, []);
 
-  // 2B. Live Realtime Listener: Sinkronisasi status riwayat pesanan seketika saat diproses sekolah di Aksara
+  // 2B. Smart Focus Sync (Pengganti WebSocket Realtime agar 0 beban koneksi saat 10.000-50.000 ortu online)
+  // Otomatis menyegarkan pengaturan & status pesanan saat orang tua kembali ke layar browser (jeda min. 30 detik)
   useEffect(() => {
     let isSubscribed = true;
-    const ordersChannel = supabase
-      .channel('realtime_kanvas_parent_orders')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'parent_orders' },
-        () => {
-          if (isSubscribed) {
-            fetchLiveParentOrders();
-          }
-        }
-      )
-      .subscribe();
+    let lastFocusSyncAt = Date.now();
+
+    const syncSettingsOnly = async () => {
+      try {
+        const { data } = await supabase
+          .from('app_settings')
+          .select('key, value')
+          .in('key', ['active_academic_year', 'kanvas_app_mode']);
+        if (!isSubscribed || !data || data.length === 0) return;
+        const yrRow = data.find((d) => d.key === 'active_academic_year');
+        if (yrRow && yrRow.value) setActiveAcademicYear(yrRow.value);
+        const modeRow = data.find((d) => d.key === 'kanvas_app_mode');
+        setKanvasAppMode(modeRow && modeRow.value ? modeRow.value : 'live');
+      } catch (e) { }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 30000) return;
+      lastFocusSyncAt = now;
+      if (isSubscribed) {
+        syncSettingsOnly();
+        fetchLiveParentOrders();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
       isSubscribed = false;
-      supabase.removeChannel(ordersChannel);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [parentProfile?.email]);
 
-  // 3. Fetch live products dari Supabase (Server-Query Terarah Sesuai Jenjang Siswa Aktif)
+  // 3. Fetch live products dari Supabase dengan Smart Cache 5 Menit per jenjang (Hemat bandwidth & 0 WebSocket Realtime)
   useEffect(() => {
     let isSubscribed = true;
-    const fetchSupabaseProducts = async (isBackground = false) => {
-      if (!isBackground) setIsLoadingProducts(true);
-      try {
-        const targetLvl = (activeStudent?.level || selectedLevel || 'SD').toUpperCase();
-        const isInternal = activeStudent?.studentType === 'dalam';
-        const nextLvl = isInternal ? getNextSchoolLevel(targetLvl) : null;
-        const targetLevels = isInternal && nextLvl
-          ? [targetLvl, nextLvl.toUpperCase(), 'ALL', 'SEMUA']
-          : [targetLvl, 'ALL', 'SEMUA'];
+    const PRODUCTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit
 
+    const fetchSupabaseProducts = async (forceRefresh = false) => {
+      const targetLvl = (activeStudent?.level || selectedLevel || 'SD').toUpperCase();
+      const isInternal = activeStudent?.studentType === 'dalam';
+      const nextLvl = isInternal ? getNextSchoolLevel(targetLvl) : null;
+      const targetLevels = isInternal && nextLvl
+        ? [targetLvl, nextLvl.toUpperCase(), 'ALL', 'SEMUA']
+        : [targetLvl, 'ALL', 'SEMUA'];
+      const cacheKey = `kanvas_products_cache_v1_${targetLevels.join('_')}`;
+
+      // Cek Smart Cache di localStorage terlebih dahulu agar tidak menembak Supabase berulang dalam 5 menit
+      let hasStaleCache = false;
+      if (!forceRefresh && typeof window !== 'undefined') {
+        try {
+          const rawCache = localStorage.getItem(cacheKey);
+          if (rawCache) {
+            const parsed = JSON.parse(rawCache);
+            if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+              const ageMs = Date.now() - (Number(parsed.ts) || 0);
+              if (ageMs < PRODUCTS_CACHE_TTL_MS) {
+                if (isSubscribed) {
+                  setProducts(parsed.items);
+                  setIsLoadingProducts(false);
+                }
+                return;
+              }
+              // Tampilkan cache lama sejenak sambil menyegarkan diam-diam agar layar tidak kosong
+              hasStaleCache = true;
+              if (isSubscribed) {
+                setProducts(parsed.items);
+                setIsLoadingProducts(false);
+              }
+            }
+          }
+        } catch (e) { }
+      }
+
+      if (!hasStaleCache) setIsLoadingProducts(true);
+      try {
         const { data, error } = await supabase
           .from('products')
           .select('*')
@@ -798,34 +833,27 @@ export default function MobileStorefront() {
 
           if (formattedList.length > 0 && isSubscribed) {
             setProducts(formattedList);
+            if (typeof window !== 'undefined') {
+              try {
+                localStorage.setItem(
+                  cacheKey,
+                  JSON.stringify({ ts: Date.now(), items: formattedList })
+                );
+              } catch (e) { }
+            }
           }
         }
       } catch (err) {
         console.warn('Gagal memuat katalog seragam:', err);
       } finally {
-        if (isSubscribed && !isBackground) setIsLoadingProducts(false);
+        if (isSubscribed) setIsLoadingProducts(false);
       }
     };
 
     fetchSupabaseProducts();
 
-    // Live Realtime Listener: Sinkronisasi instan saat ada perubahan (nama/harga/stok) di Sistem Aksara
-    const channel = supabase
-      .channel(`realtime:kanvas_products_${activeStudent?.level || selectedLevel || 'SD'}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'products' },
-        () => {
-          if (isSubscribed) {
-            fetchSupabaseProducts(true);
-          }
-        }
-      )
-      .subscribe();
-
     return () => {
       isSubscribed = false;
-      supabase.removeChannel(channel);
     };
   }, [activeStudent?.level, activeStudent?.studentType, activeStudentId, selectedLevel]);
 
