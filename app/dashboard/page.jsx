@@ -254,8 +254,46 @@ export default function MobileStorefront() {
   const [myOrders, setMyOrders] = useState([]);
   const [isSyncingOrders, setIsSyncingOrders] = useState(false);
   const [selectedOrderReceipt, setSelectedOrderReceipt] = useState(null);
+  const [receiptSignature, setReceiptSignature] = useState(null);
+  const [isLoadingSignature, setIsLoadingSignature] = useState(false);
+  const [signatureError, setSignatureError] = useState('');
   const [activePendingOrderId, setActivePendingOrderId] = useState(null);
   const [nowTick, setNowTick] = useState(Date.now());
+
+  // Helper generate 4 digit Kode Ambil unik acak (1000 - 9999)
+  const generatePickupPin = () => String(Math.floor(1000 + Math.random() * 9000));
+
+  // Lazy Load: Hanya ambil 1 baris tanda tangan SVG dari Supabase saat orang tua menekan tombol lihat TTD
+  const handleLoadReceiptSignature = async (orderId) => {
+    if (!orderId) return;
+    setIsLoadingSignature(true);
+    setSignatureError('');
+    try {
+      const { data, error } = await supabase
+        .from('parent_order_signatures')
+        .select('parent_order_id, signature_svg, signer_name, signer_relation, signed_at, signed_by_staff')
+        .eq('parent_order_id', orderId)
+        .maybeSingle();
+
+      if (error) {
+        setSignatureError('Bukti tanda tangan belum tersedia di server.');
+      } else if (!data || !data.signature_svg) {
+        setSignatureError('Belum ada tanda tangan digital yang tersimpan untuk pesanan ini.');
+      } else {
+        setReceiptSignature(data);
+      }
+    } catch (err) {
+      setSignatureError('Gagal memuat bukti tanda tangan.');
+    } finally {
+      setIsLoadingSignature(false);
+    }
+  };
+
+  const handleCloseOrderReceipt = () => {
+    setSelectedOrderReceipt(null);
+    setReceiptSignature(null);
+    setSignatureError('');
+  };
 
   // Interval timer untuk hitung mundur 24 jam pesanan belum bayar
   useEffect(() => {
@@ -1332,10 +1370,15 @@ export default function MobileStorefront() {
 
     const orderNumber = activePendingOrderId || `KNP-2026-${Math.floor(10000 + Math.random() * 90000)}`;
     setActivePendingOrderId(orderNumber);
+    const existingPendingOrd = myOrders.find((o) => (o.id || o.order_number) === orderNumber);
+    const pickupPin = existingPendingOrd?.pickup_pin || generatePickupPin();
+    const invoiceNumber = existingPendingOrd?.invoice_number || `INV-${orderNumber}`;
 
     const pendingOrderRecord = {
       id: orderNumber,
       order_number: orderNumber,
+      invoice_number: invoiceNumber,
+      pickup_pin: pickupPin,
       school_name: schoolName,
       school_level: schoolLevel,
       student_name: studentName,
@@ -1365,27 +1408,32 @@ export default function MobileStorefront() {
         authUserId = session?.user?.id || null;
       } catch (e) { }
 
-      // Simpan status pesanan menunggu pembayaran ke Supabase
-      await supabase.from('parent_orders').upsert([
-        {
-          id: orderNumber,
-          parent_auth_user_id: authUserId,
-          school_name: schoolName,
-          school_level: schoolLevel,
-          student_name: studentName,
-          student_class: studentGrade,
-          parent_name: parentProfile.fullName || 'Wali Murid',
-          parent_phone: parentProfile.phone || '-',
-          parent_email: parentProfile.email || null,
-          total_amount: finalTotalAmount,
-          payment_method: 'transfer_sekolah',
-          payment_status: 'unpaid',
-          payment_receipt_url: null,
-          status: 'submitted',
-          academic_year: activeAcademicYear,
-          created_at: pendingOrderRecord.created_at,
-        },
+      // Simpan status pesanan menunggu pembayaran ke Supabase (dengan pickup_pin & invoice_number)
+      const basePendingPayload = {
+        id: orderNumber,
+        parent_auth_user_id: authUserId,
+        school_name: schoolName,
+        school_level: schoolLevel,
+        student_name: studentName,
+        student_class: studentGrade,
+        parent_name: parentProfile.fullName || 'Wali Murid',
+        parent_phone: parentProfile.phone || '-',
+        parent_email: parentProfile.email || null,
+        total_amount: finalTotalAmount,
+        payment_method: 'transfer_sekolah',
+        payment_status: 'unpaid',
+        payment_receipt_url: null,
+        status: 'submitted',
+        academic_year: activeAcademicYear,
+        created_at: pendingOrderRecord.created_at,
+      };
+
+      const { error: upErr } = await supabase.from('parent_orders').upsert([
+        { ...basePendingPayload, pickup_pin: pickupPin, invoice_number: invoiceNumber },
       ]);
+      if (upErr) {
+        await supabase.from('parent_orders').upsert([basePendingPayload]);
+      }
 
       const itemsPayload = cart.map((item) => ({
         parent_order_id: orderNumber,
@@ -1430,9 +1478,13 @@ export default function MobileStorefront() {
     const orderNumber = activePendingOrderId || `KNP-2026-${Math.floor(10000 + Math.random() * 90000)}`;
 
     const existingPending = myOrders.find((o) => (o.id || o.order_number) === orderNumber);
+    const pickupPin = existingPending?.pickup_pin || generatePickupPin();
+    const invoiceNumber = existingPending?.invoice_number || `INV-${orderNumber}`;
     const orderRecord = {
       id: orderNumber,
       order_number: orderNumber,
+      invoice_number: invoiceNumber,
+      pickup_pin: pickupPin,
       school_name: schoolName,
       school_level: schoolLevel,
       student_name: studentName,
@@ -1471,29 +1523,35 @@ export default function MobileStorefront() {
           parent_name: parentProfile.fullName || 'Wali Murid',
           parent_phone: parentProfile.phone || '-',
           parent_email: parentProfile.email || null,
+          pickup_pin: pickupPin,
+          invoice_number: invoiceNumber,
         })
         .eq('id', orderNumber);
 
       if (updErr) {
-        await supabase.from('parent_orders').upsert([
-          {
-            id: orderNumber,
-            parent_auth_user_id: authUserId,
-            school_name: schoolName,
-            school_level: schoolLevel,
-            student_name: studentName,
-            student_class: studentGrade,
-            parent_name: parentProfile.fullName || 'Wali Murid',
-            parent_phone: parentProfile.phone || '-',
-            parent_email: parentProfile.email || null,
-            total_amount: finalTotalAmount,
-            payment_method: 'transfer_sekolah',
-            payment_status: 'pending_verification',
-            payment_receipt_url: proofDriveUrl.trim() || 'Uploaded to School Google Drive',
-            status: 'submitted',
-            academic_year: activeAcademicYear,
-          },
+        const baseFinalPayload = {
+          id: orderNumber,
+          parent_auth_user_id: authUserId,
+          school_name: schoolName,
+          school_level: schoolLevel,
+          student_name: studentName,
+          student_class: studentGrade,
+          parent_name: parentProfile.fullName || 'Wali Murid',
+          parent_phone: parentProfile.phone || '-',
+          parent_email: parentProfile.email || null,
+          total_amount: finalTotalAmount,
+          payment_method: 'transfer_sekolah',
+          payment_status: 'pending_verification',
+          payment_receipt_url: proofDriveUrl.trim() || 'Uploaded to School Google Drive',
+          status: 'submitted',
+          academic_year: activeAcademicYear,
+        };
+        const { error: upFinalErr } = await supabase.from('parent_orders').upsert([
+          { ...baseFinalPayload, pickup_pin: pickupPin, invoice_number: invoiceNumber },
         ]);
+        if (upFinalErr) {
+          await supabase.from('parent_orders').upsert([baseFinalPayload]);
+        }
       }
 
       if (cart.length > 0) {
@@ -2900,9 +2958,9 @@ export default function MobileStorefront() {
                           <QrCode size={16} className="text-blue-900 shrink-0" />
                           <p className="text-[10px] text-blue-900 leading-tight">
                             {String(ord.status || '').toLowerCase() === 'completed' || String(ord.status || '').toLowerCase() === 'selesai' ? (
-                              <span><strong>Pesanan Selesai:</strong> Seragam telah berhasil diserahkan kepada siswa / wali murid. Simpan bukti ini untuk arsip Anda.</span>
+                              <span><strong>Pesanan Selesai:</strong> Seragam telah berhasil diserahkan kepada siswa / wali murid. Buka bukti di bawah jika ingin melihat tanda tangan serah terima.</span>
                             ) : String(ord.status || '').toLowerCase() === 'ready_for_pickup' || String(ord.status || '').toLowerCase() === 'siap_diambil' ? (
-                              <span className="text-emerald-950"><strong>Seragam Siap Diambil!</strong> Silakan datang ke ruang seragam / TU sekolah Anda dengan menunjukkan kode pesanan ini.</span>
+                              <span className="text-emerald-950"><strong>Seragam Siap Diambil!</strong> Silakan datang ke ruang seragam / TU sekolah dan sebutkan <strong>Kode Ambil 4 Digit</strong> di bawah ini kepada petugas.</span>
                             ) : String(ord.status || '').toLowerCase() === 'processing' || String(ord.status || '').toLowerCase() === 'verified' ? (
                               <span className="text-blue-950"><strong>Sedang Disiapkan:</strong> Pembayaran telah diverifikasi. Petugas sekolah sedang mengemas seragam pesanan Anda.</span>
                             ) : (
@@ -2911,13 +2969,38 @@ export default function MobileStorefront() {
                           </p>
                         </div>
 
+                        {/* Tampilkan Kode Ambil 4 Digit langsung di kartu saat Siap Diambil */}
+                        {(String(ord.status || '').toLowerCase() === 'ready_for_pickup' || String(ord.status || '').toLowerCase() === 'siap_diambil') && ord.pickup_pin && (
+                          <div className="p-3 rounded-2xl bg-emerald-50 border-2 border-emerald-300 flex items-center justify-between gap-2">
+                            <div>
+                              <span className="text-[10px] font-extrabold text-emerald-800 uppercase tracking-wider block">
+                                Kode Ambil Seragam (Tunjukkan ke TU)
+                              </span>
+                              <span className="text-[10px] text-emerald-700">
+                                Rahasiakan hingga Anda berada di meja pengambilan
+                              </span>
+                            </div>
+                            <span className="px-3.5 py-1.5 rounded-xl bg-emerald-700 text-amber-300 font-mono font-black text-lg tracking-[0.25em] shadow-xs select-all">
+                              {ord.pickup_pin}
+                            </span>
+                          </div>
+                        )}
+
                         {/* Tombol Tampilkan Tiket Pengambilan (Untuk PIC) */}
                         <button
-                          onClick={() => setSelectedOrderReceipt(ord)}
+                          onClick={() => {
+                            setReceiptSignature(null);
+                            setSignatureError('');
+                            setSelectedOrderReceipt(ord);
+                          }}
                           className="w-full py-2.5 bg-gradient-to-r from-[#0F2C59] to-[#1E3A8A] text-white rounded-xl text-xs font-bold hover:brightness-110 shadow-xs flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
                         >
                           <Receipt size={14} className="text-amber-400" />
-                          <span>Buka Bukti Pengambilan Seragam (Untuk PIC)</span>
+                          <span>
+                            {String(ord.status || '').toLowerCase() === 'completed' || String(ord.status || '').toLowerCase() === 'selesai'
+                              ? 'Buka Bukti & Tanda Tangan Serah Terima'
+                              : 'Buka Bukti Pengambilan Seragam (Untuk PIC)'}
+                          </span>
                         </button>
                       </>
                     )}
@@ -3722,7 +3805,7 @@ export default function MobileStorefront() {
                 </div>
               </div>
               <button
-                onClick={() => setSelectedOrderReceipt(null)}
+                onClick={handleCloseOrderReceipt}
                 className="w-8 h-8 rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200 flex items-center justify-center"
               >
                 <X size={16} />
@@ -3730,16 +3813,41 @@ export default function MobileStorefront() {
             </div>
 
             {/* Kode Pesanan Utama (Besar & Kontras untuk PIC) */}
-            <div className="bg-gradient-to-br from-blue-950 to-blue-900 rounded-2xl p-4 text-white text-center shadow-md space-y-1">
+            <div className="bg-gradient-to-br from-blue-950 to-blue-900 rounded-2xl p-4 text-white text-center shadow-md space-y-1.5">
               <span className="text-xs font-bold tracking-widest text-blue-200 uppercase">
                 Kode Pesanan Verifikasi PIC
               </span>
-              <div className="text-2xl font-black tracking-wider text-amber-400 font-mono py-1 select-all">
+              <div className="text-2xl font-black tracking-wider text-amber-400 font-mono py-0.5 select-all">
                 {selectedOrderReceipt.id || selectedOrderReceipt.order_number}
               </div>
-              <span className="inline-block px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-xs font-bold">
-                ✓ Pesanan Sah Terverifikasi
-              </span>
+              {selectedOrderReceipt.invoice_number && (
+                <div className="text-[11px] font-mono text-blue-200">
+                  No. Invoice: <strong className="text-white">{selectedOrderReceipt.invoice_number}</strong>
+                </div>
+              )}
+
+              {/* Kode Ambil 4 Digit (Untuk diserahkan saat pengambilan fisik di sekolah) */}
+              {selectedOrderReceipt.pickup_pin &&
+                String(selectedOrderReceipt.status || '').toLowerCase() !== 'completed' &&
+                String(selectedOrderReceipt.status || '').toLowerCase() !== 'selesai' &&
+                String(selectedOrderReceipt.status || '').toLowerCase() !== 'cancelled' && (
+                  <div className="mt-2 pt-2.5 border-t border-white/15">
+                    <span className="text-[10px] font-bold tracking-widest text-emerald-300 uppercase block mb-1">
+                      PIN Ambil 4 Digit (Sebutkan ke Petugas TU)
+                    </span>
+                    <div className="inline-block px-5 py-1.5 rounded-xl bg-white/15 border border-emerald-300/50 text-2xl font-black font-mono tracking-[0.35em] text-emerald-300 select-all">
+                      {selectedOrderReceipt.pickup_pin}
+                    </div>
+                  </div>
+                )}
+
+              <div>
+                <span className="inline-block px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-xs font-bold">
+                  {String(selectedOrderReceipt.status || '').toLowerCase() === 'completed' || String(selectedOrderReceipt.status || '').toLowerCase() === 'selesai'
+                    ? '✓ Seragam Sudah Diterima Siswa / Wali'
+                    : '✓ Pesanan Sah Terverifikasi'}
+                </span>
+              </div>
             </div>
 
             {/* Identitas Siswa & Wali Murid */}
@@ -3800,6 +3908,69 @@ export default function MobileStorefront() {
               </div>
             </div>
 
+            {/* Bukti Tanda Tangan Penerimaan (LAZY LOAD: Hanya dimuat saat orang tua klik tombol) */}
+            {(String(selectedOrderReceipt.status || '').toLowerCase() === 'completed' || String(selectedOrderReceipt.status || '').toLowerCase() === 'selesai') && (
+              <div className="p-3.5 rounded-2xl bg-emerald-50/80 border border-emerald-200 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-extrabold text-emerald-900">Bukti Serah Terima Seragam</span>
+                  {selectedOrderReceipt.completed_at && (
+                    <span className="text-[10px] font-semibold text-emerald-700">
+                      {new Date(selectedOrderReceipt.completed_at).toLocaleString('id-ID', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  )}
+                </div>
+
+                <div className="text-[11px] text-emerald-900 space-y-0.5">
+                  <div>
+                    Penerima:{' '}
+                    <strong>
+                      {selectedOrderReceipt.handover_recipient_name || selectedOrderReceipt.parent_name || selectedOrderReceipt.student_name}
+                    </strong>
+                    {selectedOrderReceipt.handover_recipient_relation ? ` (${selectedOrderReceipt.handover_recipient_relation})` : ''}
+                  </div>
+                  {selectedOrderReceipt.completed_by && (
+                    <div>Petugas Sekolah: <strong>{selectedOrderReceipt.completed_by}</strong></div>
+                  )}
+                </div>
+
+                {receiptSignature ? (
+                  <div className="bg-white rounded-xl border border-emerald-200 p-3 text-center space-y-1.5">
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                      Tanda Tangan Penerima Tercatat
+                    </div>
+                    <div
+                      className="w-full max-w-[280px] mx-auto bg-slate-50 rounded-lg border border-slate-200 p-2 flex items-center justify-center"
+                      dangerouslySetInnerHTML={{ __html: receiptSignature.signature_svg }}
+                    />
+                    <div className="text-[10px] text-slate-500">
+                      Ditandatangani oleh <strong>{receiptSignature.signer_name || selectedOrderReceipt.handover_recipient_name || '-'}</strong>
+                      {receiptSignature.signed_at ? ` • ${new Date(receiptSignature.signed_at).toLocaleString('id-ID')}` : ''}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      disabled={isLoadingSignature}
+                      onClick={() => handleLoadReceiptSignature(selectedOrderReceipt.id || selectedOrderReceipt.order_number)}
+                      className="w-full py-2 px-3 rounded-xl bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold transition-all flex items-center justify-center gap-1.5"
+                    >
+                      <span>{isLoadingSignature ? '⏳ Memuat Tanda Tangan...' : '✍️ Tampilkan Bukti Tanda Tangan Penerimaan'}</span>
+                    </button>
+                    {signatureError && (
+                      <p className="text-[10px] text-rose-700 text-center font-semibold">{signatureError}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Petunjuk Resmi PIC Seragam */}
             <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
               <p className="font-bold flex items-center gap-1 text-[11px]">
@@ -3813,7 +3984,7 @@ export default function MobileStorefront() {
 
             {/* Tombol Tutup */}
             <button
-              onClick={() => setSelectedOrderReceipt(null)}
+              onClick={handleCloseOrderReceipt}
               className="w-full py-3 bg-[#0F2C59] text-white rounded-xl text-xs font-bold hover:brightness-110 shadow-md"
             >
               Tutup Bukti Pengambilan
